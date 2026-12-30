@@ -1,0 +1,266 @@
+namespace bloodpass
+
+// bloodpass: a secure password / passphrase generator written in Blood
+// (pre-alpha 0.0.28). All randomness comes from the std.sys.Random
+// effect (OS CSPRNG via the Host layer); index selection uses
+// rejection sampling so every character/word is equally likely.
+
+pub struct Rand {
+    buf: Vec<u8>,
+    pos: u64,
+}
+
+pub fn Rand.below(mut r: Rand, n: u64) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    // Rejection sampling: discard bytes in the biased tail.
+    let limit = 256u64 - (256u64 % n)
+    while true {
+        if r.pos >= r.buf.len() {
+            r.buf = std.sys.Random.bytes(256u64)?
+            r.pos = 0u64
+        }
+        let b = r.buf[r.pos].to_u64()
+        r.pos += 1u64
+        if b < limit { return b % n }
+    }
+    0u64
+}
+
+pub fn lower_chars() -> str { "abcdefghijklmnopqrstuvwxyz" }
+pub fn upper_chars() -> str { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" }
+pub fn digit_chars() -> str { "0123456789" }
+pub fn symbol_chars() -> str { "!@#$%^&*()-_=+[]{};:,.<>?/" }
+
+// The character pool for a class selection. When none of
+// --lower/--upper/--digits/--symbols is given, all classes are on
+// (minus symbols with --no-symbols); giving any of them selects
+// exactly those classes.
+pub fn build_pool(lower: bool, upper: bool, digits: bool, symbols: bool) -> str {
+    let pool = ""
+    if lower { pool.push(lower_chars()) }
+    if upper { pool.push(upper_chars()) }
+    if digits { pool.push(digit_chars()) }
+    if symbols { pool.push(symbol_chars()) }
+    pool
+}
+
+pub fn entropy_bits(count: u64, choices: u64) -> f64 {
+    if count == 0u64 || choices < 2u64 { return 0.0 }
+    count.to_f64() * std.f64.log2(choices.to_f64())
+}
+
+pub fn fmt_bits(x: f64) -> str {
+    let whole = x.to_u64()
+    let tenth = ((x - whole.to_f64()) * 10.0 + 0.5).to_u64()
+    if tenth >= 10u64 { return "${whole + 1u64}.0" }
+    "${whole}.${tenth}"
+}
+
+// Built-in passphrase wordlist: 205 short, unambiguous English words.
+pub fn wordlist() -> Vec<str> {
+    let text = "apple river stone cloud tiger ocean maple harbor candle velvet ".clone()
+        text.push("amber birch cedar coral delta ember falcon garden glacier hazel ")
+        text.push("island jungle kettle lemon meadow nectar orchard pebble quartz raven ")
+        text.push("saddle timber umber violet walnut yellow zephyr anchor beacon cinder ")
+        text.push("dune eclipse forest garnet hollow ivory juniper kindle lagoon marble ")
+        text.push("nomad onyx prairie quiver ridge saffron tundra urban valley willow ")
+        text.push("yonder zinc atlas breeze canyon desert elm fjord grove heron ")
+        text.push("indigo jasper krill linden magnet nutmeg opal pollen quill ")
+        text.push("rowan sorrel thistle urchin verbena wren xenon yarrow zinnia alder ")
+        text.push("basalt clover mesa fable topaz heather iris sycamore kestrel lotus ")
+        text.push("magnolia nightfall otter poppy quince reed sage tansy ursinia ")
+        text.push("vervain wheat xylem yucca zelkova almond briar cobble dahlia elder ")
+        text.push("fern gorse holly inkberry jonquil kale laurel mulberry nettle ")
+        text.push("oleander pansy quaking rosemary sunflower tarragon upland vetch wisteria ")
+        text.push("xeric yew aster acorn bramble chestnut dock elderberry fig grape ")
+        text.push("hawthorn ivy jackfruit kiwi lime mango clove olive plum medlar ")
+        text.push("raspberry chervil tangerine ugli vanilla watermelon xigua yam zucchini ")
+        text.push("apricot blueberry cranberry damson elderflower feijoa guava huckleberry ilama jujube ")
+        text.push("kumquat lychee melon nectarine orange papaya quandong rambutan strawberry tamarind ")
+        text.push("umbrella voavanga wolfberry ximenia yangmei zapote avocado banana cherry dragonfruit ")
+        text.push("boysenberry persimmon currant honeydew imbe breadfruit kiwano loquat loganberry nance")
+    text.split(" ")
+}
+
+pub fn parse_u64(s: str) -> i64 {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return -1i64 }
+    let n: i64 = 0i64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return -1i64 }
+        n = n * 10i64 + (c - 48u8).to_i64()
+        if n > 100000i64 { return -1i64 }
+        i += 1u64
+    }
+    n
+}
+
+pub fn usage() -> str {
+    "bloodpass 0.1.0 -- a secure password generator written in Blood\nusage: bloodpass [OPTIONS]\n  -l N, --length N   password length (default 20)\n  -n N, --count N    how many to generate (default 1)\n      --no-symbols   exclude symbols from the default pool\n      --lower        select classes: only those named among\n      --upper        --lower/--upper/--digits/--symbols are used\n      --digits       (default: all classes)\n      --symbols\n  -p, --passphrase   passphrase mode (words from a 205-word list)\n      --words N      words per passphrase (default 5)\n      --sep S        passphrase separator (default -)\n  -q, --quiet        do not print the entropy line (stderr)\n  -h, --help         this help\n  -V, --version      version\nPasswords go to stdout; the entropy estimate goes to stderr.\nRandomness: OS CSPRNG via Blood std.sys.Random, rejection-sampled.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let length: u64 = 20u64
+        let count: u64 = 1u64
+        let words: u64 = 5u64
+        let sep = "-"
+        let passphrase = false
+        let quiet = false
+        let no_symbols = false
+        let sel_lower = false
+        let sel_upper = false
+        let sel_digits = false
+        let sel_symbols = false
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("bloodpass 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "-p" || a == "--passphrase" {
+                passphrase = true
+            } else if a == "-q" || a == "--quiet" {
+                quiet = true
+            } else if a == "--no-symbols" {
+                no_symbols = true
+            } else if a == "--lower" {
+                sel_lower = true
+            } else if a == "--upper" {
+                sel_upper = true
+            } else if a == "--digits" {
+                sel_digits = true
+            } else if a == "--symbols" {
+                sel_symbols = true
+            } else if a == "-l" || a == "--length" || a == "-n" || a == "--count" || a == "--words" {
+                if ai >= args.len() || parse_u64(args[ai]) <= 0i64 {
+                    std.sys.Stdio.eprintln("bloodpass: ${a} needs a positive number")
+                    std.os.exit(2u8)
+                }
+                let v = parse_u64(args[ai]).to_u64()
+                ai += 1u64
+                if a == "-l" || a == "--length" { length = v }
+                else if a == "-n" || a == "--count" { count = v }
+                else { words = v }
+            } else if a == "--sep" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodpass: --sep needs a value")
+                    std.os.exit(2u8)
+                }
+                sep = args[ai].clone()
+                ai += 1u64
+            } else {
+                std.sys.Stdio.eprintln("bloodpass: unknown option ${a}")
+                std.sys.Stdio.eprintln(usage())
+                std.os.exit(2u8)
+            }
+        }
+        if length > 4096u64 || count > 10000u64 || words > 256u64 {
+            std.sys.Stdio.eprintln("bloodpass: value too large (length<=4096, count<=10000, words<=256)")
+            std.os.exit(2u8)
+        }
+        let r = Rand { buf: [], pos: 0u64 }
+        let out = std.bytes.Bytes.new()
+        if passphrase {
+            let list = wordlist()
+            let ci: u64 = 0u64
+            while ci < count {
+                let wi: u64 = 0u64
+                while wi < words {
+                    if wi > 0u64 { out.push_str(sep) }
+                    out.push_str(list[r.below(list.len())?])
+                    wi += 1u64
+                }
+                out.push_str("\n")
+                ci += 1u64
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            if !quiet {
+                let bits = entropy_bits(words, list.len())
+                std.sys.Stdio.eprintln("bloodpass: entropy ~${fmt_bits(bits)} bits (${words} words from ${list.len()})")
+            }
+            return
+        }
+        let any_sel = sel_lower || sel_upper || sel_digits || sel_symbols
+        let use_lower = if any_sel { sel_lower } else { true }
+        let use_upper = if any_sel { sel_upper } else { true }
+        let use_digits = if any_sel { sel_digits } else { true }
+        let use_symbols = if any_sel { sel_symbols } else { !no_symbols }
+        let pool = build_pool(use_lower, use_upper, use_digits, use_symbols)
+        let pool_bytes: [u8] = pool
+        // Classes to guarantee at least one character from each.
+        let classes: Vec<str> = []
+        if use_lower { classes.push(lower_chars()) }
+        if use_upper { classes.push(upper_chars()) }
+        if use_digits { classes.push(digit_chars()) }
+        if use_symbols { classes.push(symbol_chars()) }
+        let ci: u64 = 0u64
+        while ci < count {
+            let chars: Vec<u8> = []
+            if length >= classes.len() {
+                let ki: u64 = 0u64
+                while ki < classes.len() {
+                    let cls: [u8] = classes[ki]
+                    chars.push(cls[r.below(cls.len())?])
+                    ki += 1u64
+                }
+            }
+            while chars.len() < length {
+                chars.push(pool_bytes[r.below(pool_bytes.len())?])
+            }
+            // Fisher-Yates shuffle so guaranteed chars are not in front.
+            let i = chars.len()
+            while i > 1u64 {
+                i -= 1u64
+                let j = r.below(i + 1u64)?
+                let tmp = chars[i]
+                chars[i] = chars[j]
+                chars[j] = tmp
+            }
+            out.push_bytes(chars)
+            out.push_str("\n")
+            ci += 1u64
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        if !quiet {
+            let bits = entropy_bits(length, pool_bytes.len())
+            std.sys.Stdio.eprintln("bloodpass: entropy ~${fmt_bits(bits)} bits (length ${length}, pool ${pool_bytes.len()}; class guarantee lowers it slightly)")
+        }
+    }
+}
+
+test "pool composition" {
+    assert build_pool(true, false, false, false) == "abcdefghijklmnopqrstuvwxyz"
+    assert build_pool(false, false, true, false).len() == 10u64
+    assert build_pool(true, true, true, true).len() == 26u64 + 26u64 + 10u64 + 26u64
+    assert build_pool(true, true, true, false).len() == 62u64
+}
+
+test "entropy math" {
+    assert entropy_bits(10u64, 2u64) == 10.0
+    let bits = entropy_bits(20u64, 88u64)
+    assert bits > 129.0 && bits < 130.0
+    assert fmt_bits(129.24) == "129.2"
+    assert fmt_bits(9.97) == "10.0"
+}
+
+test "wordlist has 205 unique words" {
+    let list = wordlist()
+    assert list.len() == 205u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        assert list[i].len() >= 2u64
+        let j = i + 1u64
+        while j < list.len() {
+            assert list[i] != list[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+}

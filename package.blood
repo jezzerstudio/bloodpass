@@ -1,0 +1,6 @@
+Package {
+    name: "bloodpass"
+    version: "0.1.0"
+    entry: "bloodpass.main"
+    ffi: Ffi {}
+}
